@@ -1,0 +1,5 @@
+# Provider qualification
+
+S3 and R2 use the object_store AWS client with native ETag conditional puts; GCS uses the GCS client. Conditional writes never fall back to unconditional writes. Provider errors are sanitized, uncertain writes require rereading head, and versions are scoped to provider/key. ETags can repeat for identical payloads; checkpoint/fencing manifests must encode monotonic epochs and generations. Bucket clients are blocking and must be invoked from a blocking pool.
+
+CI runs the shared in-memory contract. For live qualification use isolated disposable buckets, minimal privileges and a unique ATTO_TEST_UNIQUE_PREFIX=atto-qualification-... for each run. Supply ATTO_TEST_PROVIDER=s3, r2 or gcs, ATTO_TEST_BUCKET, SDK credentials, and ATTO_TEST_S3_ENDPOINT for R2/custom services; run cargo test live_provider_contract -- --ignored. Each run leaves a test object; clean up only the dedicated test prefix through authorized tooling. No live provider result is claimed until executed. Production timeout, retry and versioning policies still require qualification.
