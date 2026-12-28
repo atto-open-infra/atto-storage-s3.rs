@@ -47,3 +47,9 @@ This component implements mechanisms behind public Atto core/standard-library co
 ## Implementation and telemetry gates
 
 Rust first, progressively adopt Atto; full AOT, zero-GC capable deterministic reclamation, no interpreter fallback; JIT only for optimization/instrumentation. Python is blacklisted in source, tests, scripts, build and CI; enforce automatically. Pin dependencies, use least privilege, record AI provenance and qualify negative tests, cancellation and bounded resources. Use atto-telemetry.rs for bounded OpenTelemetry instrumentation of conditional writes, versioned manifests, ownership fencing and upload latency; propagate W3C context, link durable segments, redact secrets, bound metric cardinality and isolate tenants. Optional OTLP export must not compromise correctness. Distinguish proposed from implemented and verified capabilities.
+
+## Provider wire format (ATTOOBJ1)
+
+The Bucket adapter stores an eight-byte format marker, a 32-byte OS-random write nonce, and the logical payload. Logical payload limits exclude the 40-byte header. Every attempted write obtains a new nonce, including equal-content replacements. This avoids routine S3 content-derived ETag ABA for adapter-managed objects; it is not a cryptographic proof of provider ETag uniqueness. A failed or ambiguous write must be reconciled by reading committed state, never blindly retried. Restrict bucket writers to this adapter and do not restore old raw object versions over live keys.
+
+**Compatibility:** pre-envelope objects are intentionally rejected on reads; do not point this version at an existing raw-format bucket without an offline, verified migration to a new prefix/bucket. The wire format is not a generic raw S3 client. Live AWS/R2/GCS qualification remains opt-in; MinIO is a separate integration gate.
