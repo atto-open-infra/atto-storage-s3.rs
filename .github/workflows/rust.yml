@@ -8,3 +8,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --all-targets
+  minio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start isolated MinIO
+        run: |
+          docker run --rm -d --name atto-minio -p 127.0.0.1:9000:9000 -e MINIO_ROOT_USER=atto-ci-user -e MINIO_ROOT_PASSWORD=atto-ci-test-password minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+          for n in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:9000/minio/health/ready; then break; fi
+            sleep 1
+          done
+          curl --fail http://127.0.0.1:9000/minio/health/ready
+          AWS_ACCESS_KEY_ID=atto-ci-user AWS_SECRET_ACCESS_KEY=atto-ci-test-password AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket atto-qualification
+      - run: cargo test minio_contract -- --ignored
+      - if: always()
+        run: docker rm -f atto-minio || true
