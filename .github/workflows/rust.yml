@@ -10,12 +10,22 @@ jobs:
       - run: cargo test --all-targets
   minio:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - name: Build pinned MinIO from upstream source
+        run: |
+          GOBIN="$RUNNER_TEMP/atto-bin" go install github.com/minio/minio@RELEASE.2025-04-22T22-12-26Z
+          "$RUNNER_TEMP/atto-bin/minio" --version
       - name: Start isolated MinIO
         run: |
-          docker run --rm -d --name atto-minio -p 127.0.0.1:9000:9000 -e MINIO_ROOT_USER=atto-ci-user -e MINIO_ROOT_PASSWORD=atto-ci-test-password minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+          mkdir -p "$RUNNER_TEMP/atto-minio"
+          MINIO_ROOT_USER=atto-ci-user MINIO_ROOT_PASSWORD=atto-ci-test-password "$RUNNER_TEMP/atto-bin/minio" server --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 "$RUNNER_TEMP/atto-minio" > "$RUNNER_TEMP/atto-minio.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/atto-minio.pid"
           for n in $(seq 1 60); do
             if curl --fail --silent http://127.0.0.1:9000/minio/health/ready; then break; fi
             sleep 1
@@ -24,4 +34,6 @@ jobs:
           AWS_ACCESS_KEY_ID=atto-ci-user AWS_SECRET_ACCESS_KEY=atto-ci-test-password AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket atto-qualification
       - run: cargo test minio_contract -- --ignored
       - if: always()
-        run: docker rm -f atto-minio || true
+        run: |
+          if test -f "$RUNNER_TEMP/atto-minio.pid"; then kill "$(cat "$RUNNER_TEMP/atto-minio.pid")" || true; fi
+          if test -f "$RUNNER_TEMP/atto-minio.log"; then tail -60 "$RUNNER_TEMP/atto-minio.log"; fi
