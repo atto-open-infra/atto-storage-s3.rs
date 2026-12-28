@@ -7,6 +7,26 @@ use std::{sync::{Arc, mpsc}, thread, time::{Duration, Instant}};
 use futures_util::StreamExt;
 const DEFAULT_LIMIT: usize = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+// Provider ETags can be content-derived. Store unique bytes on every replacement
+// so A->B->A at the logical level cannot normally resurrect the first ETag.
+const MAGIC: &[u8;8] = b"ATTOOBJ1";
+const HEADER: usize = 8 + 32;
+fn envelope(bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+    let mut nonce = [0u8;32];
+    getrandom::getrandom(&mut nonce).map_err(|_| backend("object nonce generation failed"))?;
+    let mut result = Vec::with_capacity(HEADER + bytes.len());
+    result.extend_from_slice(MAGIC);
+    result.extend_from_slice(&nonce);
+    result.extend_from_slice(&bytes);
+    Ok(result)
+}
+fn unwrap_envelope(mut bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+    if bytes.len() < HEADER || &bytes[..8] != MAGIC {
+        return Err(backend("unsupported object format; explicit migration required"));
+    }
+    bytes.drain(..HEADER);
+    Ok(bytes)
+}
 
 #[derive(Serialize, Deserialize)]
 struct Token { scope: String, key: String, e_tag: Option<String>, version: Option<String> }
@@ -66,18 +86,18 @@ impl Bucket {
                                 Ok(value) => {
                                     let v = encode(&scope, &key, value.meta.e_tag.clone(), value.meta.version.clone())?;
                                     let expected = usize::try_from(value.meta.size).map_err(|_| backend("object size overflow"))?;
-                                    if expected > max_bytes { return Err(backend("object exceeds limit")); }
+                                    if expected > max_bytes + HEADER { return Err(backend("object exceeds limit")); }
                                     let mut bytes = Vec::new();
                                     let mut stream = value.into_stream();
                                     while let Some(chunk) = stream.next().await {
                                         let chunk = chunk.map_err(|_| backend("object read failed"))?;
-                                        if bytes.len().checked_add(chunk.len()).filter(|n| *n <= max_bytes && *n <= expected).is_none() {
+                                        if bytes.len().checked_add(chunk.len()).filter(|n| *n <= max_bytes + HEADER && *n <= expected).is_none() {
                                             return Err(backend("object exceeds declared size or limit"));
                                         }
                                         bytes.extend_from_slice(&chunk);
                                     }
                                     if bytes.len() != expected { return Err(backend("truncated object")); }
-                                    Ok(Some(Object { version: v, bytes }))
+                                    Ok(Some(Object { version: v, bytes: unwrap_envelope(bytes)? }))
                                 }
                                 Err(object_store::Error::NotFound { .. }) => Ok(None),
                                 Err(_) => Err(backend("object read failed")),
@@ -90,7 +110,7 @@ impl Bucket {
                         if remaining.is_zero() { let _ = reply.send(Err(backend("write expired before dispatch"))); continue; }
                         let result = rt.block_on(async { tokio::time::timeout(remaining, async {
                             let mode = mode(&scope, &key, condition)?;
-                            match remote.put_opts(&path(&key)?, bytes.into(), mode.into()).await {
+                            match remote.put_opts(&path(&key)?, envelope(bytes)?.into(), mode.into()).await {
                                 Ok(result) => encode(&scope, &key, result.e_tag, result.version),
                                 Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Err(Error::PreconditionFailed),
                                 Err(_) => Err(backend("conditional write failed or outcome unknown; reconcile by reading head")),
@@ -152,12 +172,26 @@ mod tests {
         let v2 = b.put(key, b"v2".to_vec(), Condition::Match(first.clone())).unwrap();
         assert_eq!(a.put(key, b"stale".to_vec(), Condition::Match(first)), Err(Error::PreconditionFailed));
         assert_eq!(a.get(key).unwrap().unwrap().bytes, b"v2");
-        assert_eq!(a.put("other-key", b"x".to_vec(), Condition::Match(v2)), Err(Error::PreconditionFailed));
+        assert_eq!(a.put("other-key", b"x".to_vec(), Condition::Match(v2.clone())), Err(Error::PreconditionFailed));
+        let original = a.get(key).unwrap().unwrap().version;
+        let v3 = a.put(key,b"v1".to_vec(),Condition::Match(v2)).unwrap();
+        let v4 = b.put(key,b"v2".to_vec(),Condition::Match(v3)).unwrap();
+        assert_ne!(original,v4);
+        assert_eq!(a.put(key,b"stale-aba".to_vec(),Condition::Match(original)),Err(Error::PreconditionFailed));
+        assert_eq!(b.get(key).unwrap().unwrap().bytes,b"v2");
     }
     #[test]
     fn provider_contract_through_memory() {
         let remote = Arc::new(object_store::memory::InMemory::new());
         contract(Bucket::from_remote("test".into(), remote.clone()).unwrap(), Bucket::from_remote("test".into(), remote).unwrap(), "manifest");
+    }
+    #[test]
+    fn envelope_unique_and_legacy_fails_closed() {
+        let a = envelope(vec![1,2]).unwrap();
+        let b = envelope(vec![1,2]).unwrap();
+        assert_ne!(a,b);
+        assert_eq!(unwrap_envelope(a).unwrap(),vec![1,2]);
+        assert!(unwrap_envelope(vec![1,2]).is_err());
     }
     #[test]
     fn bounds_and_traversal() {
