@@ -269,6 +269,28 @@ impl ObjectStore for Bucket {
             .map_err(|_| backend("write deadline or worker stopped; outcome unknown"))?
     }
 }
+/// Offline import from a trusted, frozen raw export. The caller must supply the
+/// exact inventory bytes and use a separate, empty ATTOOBJ1 bucket or prefix.
+/// No source mutation, format guessing, or overwrite. On ambiguous responses
+/// rerun with the identical inventory. Publish manifests after their payloads.
+pub fn import_legacy(destination: &mut Bucket, key: &str, raw: &[u8]) -> Result<Version, Error> {
+    path(key)?;
+    if raw.len() > destination.max_bytes {
+        return Err(backend("legacy object exceeds limit"));
+    }
+    match destination.put(key, raw.to_vec(), Condition::Absent) {
+        Ok(_) | Err(Error::PreconditionFailed) => {}
+        Err(e) => return Err(e),
+    }
+    let stored = destination
+        .get(key)?
+        .ok_or_else(|| backend("migration verification missing"))?;
+    if stored.bytes != raw {
+        return Err(Error::PreconditionFailed);
+    }
+    Ok(stored.version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +340,31 @@ mod tests {
         assert_eq!(unwrap_envelope(a).unwrap(), vec![1, 2]);
         assert!(unwrap_envelope(vec![1, 2]).is_err());
     }
+    fn verify_import(mut destination: Bucket) {
+        let raw =
+            b"ATTOOBJ1legacy bytes are never decoded by the importer, even with a matching prefix";
+        let version = import_legacy(&mut destination, "import/old", raw).unwrap();
+        assert_eq!(
+            import_legacy(&mut destination, "import/old", raw).unwrap(),
+            version
+        );
+        assert_eq!(
+            import_legacy(&mut destination, "import/old", b"conflict"),
+            Err(Error::PreconditionFailed)
+        );
+        assert_eq!(destination.get("import/old").unwrap().unwrap().bytes, raw);
+        assert!(import_legacy(&mut destination, "../outside", raw).is_err());
+    }
+    #[test]
+    fn offline_import_is_resumable() {
+        verify_import(
+            Bucket::from_remote(
+                "test".into(),
+                Arc::new(object_store::memory::InMemory::new()),
+            )
+            .unwrap(),
+        );
+    }
     #[test]
     fn bounds_and_traversal() {
         let remote = Arc::new(object_store::memory::InMemory::new());
@@ -351,6 +398,7 @@ mod tests {
             Bucket::from_remote("minio-local-test".into(), Arc::new(remote)).unwrap()
         };
         contract(build(), build(), "minio-contract/manifest");
+        verify_import(build());
     }
     #[test]
     #[ignore = "requires explicitly configured test bucket; leaves unique test object"]
@@ -362,7 +410,20 @@ mod tests {
         let endpoint = std::env::var("ATTO_TEST_S3_ENDPOINT").ok();
         let build = || match provider.as_str() {
             "gcs" => Bucket::gcs(&bucket).unwrap(),
-            "s3" | "r2" => Bucket::s3(&bucket, endpoint.as_deref()).unwrap(),
+            "s3" => {
+                assert!(endpoint.is_none());
+                Bucket::s3(&bucket, None).unwrap()
+            }
+            "r2" => {
+                let host = endpoint
+                    .as_deref()
+                    .unwrap()
+                    .strip_prefix("https://")
+                    .unwrap();
+                let account = host.strip_suffix(".r2.cloudflarestorage.com").unwrap();
+                assert!(account.len() == 32 && account.bytes().all(|b| b.is_ascii_hexdigit()));
+                Bucket::s3(&bucket, endpoint.as_deref()).unwrap()
+            }
             _ => panic!("unknown provider"),
         };
         contract(build(), build(), &format!("{prefix}/manifest"));
